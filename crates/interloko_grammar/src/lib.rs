@@ -1666,6 +1666,475 @@ impl<'g, 's> RecoveryReport<'g, 's> {
     }
 }
 
+/// Why an append parser session could not be constructed or updated.
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AppendParseSessionError {
+    /// The requested root rule is absent from the compiled grammar.
+    RootRuleNotFound,
+    /// The root is not exactly `Rule(inner)*` or `Rule(inner)+`.
+    UnsupportedRoot,
+    /// The grammar contains lookahead or `until(...)`, whose match can depend
+    /// on source appended arbitrarily far in the future.
+    FutureDependentExpression,
+    /// The grammar contains a recursive rule/application call graph.
+    RecursiveRule,
+    /// The grammar uses `super`; append safety across inherited dispatch is not
+    /// yet proven by this conservative implementation.
+    SuperExpression,
+    /// Appended source would make an absolute byte position exceed `usize`.
+    SourceOffsetOverflow,
+}
+
+/// Owned analogue of [`ExpectedFragment`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum OwnedExpectedFragment {
+    /// A named grammar rule.
+    Rule(String),
+    /// A literal token.
+    Literal(String),
+    /// A character-class expression.
+    CharacterClass(String),
+    /// End of the parsed region.
+    EndOfRegion,
+    /// An ordered-choice expression.
+    Choice,
+    /// A negative-lookahead expression matched.
+    NegativeLookahead,
+}
+
+/// Lifetime-free parse failure used by append-session reports.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct OwnedParseError {
+    /// Error span in the caller's absolute coordinate system.
+    pub span: Span,
+    /// Owned expected fragments.
+    pub expected: Vec<OwnedExpectedFragment>,
+}
+
+impl OwnedParseError {
+    fn from_parse_error(error: &ParseError<'_>) -> Self {
+        Self {
+            span: error.span,
+            expected: error
+                .expected
+                .iter()
+                .map(|fragment| match fragment {
+                    ExpectedFragment::Rule(name) => {
+                        OwnedExpectedFragment::Rule((*name).to_string())
+                    }
+                    ExpectedFragment::Literal(value) => {
+                        OwnedExpectedFragment::Literal((*value).to_string())
+                    }
+                    ExpectedFragment::CharacterClass(value) => {
+                        OwnedExpectedFragment::CharacterClass((*value).to_string())
+                    }
+                    ExpectedFragment::EndOfRegion => OwnedExpectedFragment::EndOfRegion,
+                    ExpectedFragment::Choice => OwnedExpectedFragment::Choice,
+                    ExpectedFragment::NegativeLookahead => OwnedExpectedFragment::NegativeLookahead,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Whether an append update retains an uncommitted suffix.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[non_exhaustive]
+pub enum AppendParseStatus {
+    /// No source is currently waiting for a later append or [`AppendParseSession::finish`].
+    Ready,
+    /// The suffix is intentionally provisional. This includes a complete last
+    /// item because sessions keep a one-item commitment lag.
+    Pending,
+}
+
+/// Evidence about reuse and parser work for one append or finish operation.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct AppendParseMetrics {
+    /// Root children retained without parsing them again.
+    pub reused_committed_nodes: usize,
+    /// Absolute source position where this operation began reparsing.
+    pub reparsed_from: usize,
+    /// Work counters for the uncommitted suffix parse.
+    pub suffix_parse: ParseMetrics,
+}
+
+/// Owned result of [`AppendParseSession::append`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppendParseUpdate {
+    /// Successful item nodes that became durable during this append.
+    pub newly_committed: Vec<OwnedRuleNode>,
+    /// Newly durable recovery errors corresponding to committed source.
+    /// Iteration 1 keeps an error-bearing suffix wholly provisional, so this
+    /// remains empty; it is reserved for future proven synchronization rules.
+    pub errors: Vec<OwnedParseError>,
+    /// Current suffix diagnostics. These are provisional while `status` is
+    /// [`AppendParseStatus::Pending`] and are recomputed on every append.
+    pub pending_errors: Vec<OwnedParseError>,
+    /// Absolute beginning of the suffix that a later append will reparse.
+    pub pending_from: usize,
+    /// Whether a provisional suffix remains.
+    pub status: AppendParseStatus,
+    /// Reuse and suffix-parser counters.
+    pub metrics: AppendParseMetrics,
+}
+
+/// Genuinely owned final result of [`AppendParseSession::finish`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct AppendParseFinalReport {
+    /// Recovered root spanning all appended source.
+    pub root: OwnedRuleNode,
+    /// All final recovery errors, in source order.
+    pub errors: Vec<OwnedParseError>,
+    /// Reuse and suffix-parser counters for finalization.
+    pub metrics: AppendParseMetrics,
+}
+
+/// Append-only recovering parser for a top-level item repetition.
+///
+/// A session accepts only a root whose expression is exactly `Rule(inner)*` or
+/// `Rule(inner)+`. It parses only the suffix following its durable children and
+/// keeps the trailing successful item provisional, because ordinary PEG
+/// constructs such as ordered choice, optional expressions, and repetition can
+/// grow when more source arrives. If the provisional suffix contains any
+/// recovery error, the whole suffix remains provisional until [`Self::finish`].
+///
+/// The Iteration-1 safety subset excludes `until(...)`, lookahead, recursive
+/// rule/application call graphs, and `super` anywhere in the compiled grammar
+/// and its parent chain. Those constructs do not yet have a proven finite
+/// commitment boundary. Non-recursive parametric applications are accepted.
+/// Validation intentionally covers the whole compiled closure (including
+/// presently unreachable and overridden parent rules), making construction fail
+/// closed when later grammar rewrites could expose an unsafe expression.
+///
+/// The session and all reports are `no_std` compatible and use only `alloc`.
+pub struct AppendParseSession<'a, 'g> {
+    grammar: &'a CompiledGrammar<'g>,
+    root_rule: &'g str,
+    source_offset: usize,
+    source: String,
+    committed_end: usize,
+    committed: Vec<OwnedRuleNode>,
+    errors: Vec<OwnedParseError>,
+}
+
+impl<'a, 'g> AppendParseSession<'a, 'g> {
+    /// Constructs an empty append session after conservative structural
+    /// validation of the compiled grammar.
+    pub fn new(
+        grammar: &'a CompiledGrammar<'g>,
+        root_rule: &str,
+        source_offset: usize,
+    ) -> Result<Self, AppendParseSessionError> {
+        let root = grammar
+            .rule(root_rule)
+            .ok_or(AppendParseSessionError::RootRuleNotFound)?;
+        match &root.expression {
+            RuleExpression::ZeroOrMore(inner) | RuleExpression::OneOrMore(inner)
+                if matches!(inner.as_ref(), RuleExpression::Rule(_)) => {}
+            _ => return Err(AppendParseSessionError::UnsupportedRoot),
+        }
+        validate_append_grammar(grammar)?;
+        // Use the grammar-owned spelling so parser reports retain the grammar
+        // lifetime rather than borrowing the constructor argument.
+        let root_rule = root.name;
+        Ok(Self {
+            grammar,
+            root_rule,
+            source_offset,
+            source: String::new(),
+            committed_end: 0,
+            committed: Vec::new(),
+            errors: Vec::new(),
+        })
+    }
+
+    /// Returns all source appended so far.
+    #[must_use]
+    pub fn source(&self) -> &str {
+        &self.source
+    }
+
+    /// Returns durable root children accumulated so far.
+    #[must_use]
+    pub fn committed(&self) -> &[OwnedRuleNode] {
+        &self.committed
+    }
+
+    /// Appends one UTF-8 chunk and reparses only the provisional suffix.
+    ///
+    /// Empty chunks run the same deterministic suffix parse and do not change
+    /// commitment when no new source makes a boundary provable.
+    pub fn append(&mut self, chunk: &str) -> Result<AppendParseUpdate, AppendParseSessionError> {
+        let new_len = self
+            .source
+            .len()
+            .checked_add(chunk.len())
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        self.source_offset
+            .checked_add(new_len)
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        self.source.push_str(chunk);
+        let reparsed_from = self
+            .source_offset
+            .checked_add(self.committed_end)
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        let reused_committed_nodes = self.committed.len();
+        let report = interpret_region_recovering(
+            self.grammar,
+            self.root_rule,
+            &self.source[self.committed_end..],
+            reparsed_from,
+        );
+        let metrics = report.metrics;
+        let mut children: Vec<OwnedRuleNode> = report
+            .root
+            .as_ref()
+            .map(|root| root.children.iter().map(RuleNode::to_owned_tree).collect())
+            .unwrap_or_default();
+        let parsed_errors: Vec<OwnedParseError> = report
+            .errors
+            .iter()
+            .map(OwnedParseError::from_parse_error)
+            .collect();
+
+        // Everything before the final successful item is stable. Keeping the
+        // item itself also keeps any following EOF recovery provisional.
+        let commit_count = if parsed_errors.is_empty() {
+            children
+                .iter()
+                .rposition(|node| node.kind != OwnedRuleNodeKind::RecoveryError)
+                .unwrap_or(0)
+        } else {
+            // A recovery found in an append prefix might only be an incomplete
+            // outer item whose interior happens to contain item-shaped text.
+            // Keep the entire suffix provisional until it parses without
+            // recovery; this is what makes splits inside nested constructs safe.
+            0
+        };
+        let newly_committed: Vec<OwnedRuleNode> = children.drain(..commit_count).collect();
+        if !newly_committed.is_empty() {
+            if let Some(first_pending) = children.first() {
+                self.committed_end = first_pending.span.start.saturating_sub(self.source_offset);
+            } else if let Some(last) = newly_committed.last() {
+                self.committed_end = last.span.end.saturating_sub(self.source_offset);
+            }
+        }
+        let pending_from = self
+            .source_offset
+            .checked_add(self.committed_end)
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        let mut new_errors = Vec::new();
+        for error in &parsed_errors {
+            if error.span.start < pending_from {
+                new_errors.push(error.clone());
+            }
+        }
+        self.committed.extend(newly_committed.iter().cloned());
+        self.errors.extend(new_errors.iter().cloned());
+        let status = if self.committed_end < self.source.len() {
+            AppendParseStatus::Pending
+        } else {
+            AppendParseStatus::Ready
+        };
+        Ok(AppendParseUpdate {
+            newly_committed,
+            errors: new_errors,
+            pending_errors: parsed_errors,
+            pending_from,
+            status,
+            metrics: AppendParseMetrics {
+                reused_committed_nodes,
+                reparsed_from,
+                suffix_parse: metrics,
+            },
+        })
+    }
+
+    /// Finalizes the provisional suffix. Consuming `self` makes appending after
+    /// finish impossible and returns a report independent of the source buffer
+    /// and grammar lifetimes.
+    pub fn finish(mut self) -> Result<AppendParseFinalReport, AppendParseSessionError> {
+        let source_end = self
+            .source_offset
+            .checked_add(self.source.len())
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        let reparsed_from = self
+            .source_offset
+            .checked_add(self.committed_end)
+            .ok_or(AppendParseSessionError::SourceOffsetOverflow)?;
+        let reused_committed_nodes = self.committed.len();
+        let report = interpret_region_recovering(
+            self.grammar,
+            self.root_rule,
+            &self.source[self.committed_end..],
+            reparsed_from,
+        );
+        let suffix_metrics = report.metrics;
+        if let Some(root) = report.root {
+            self.committed
+                .extend(root.children.iter().map(RuleNode::to_owned_tree));
+        }
+        self.errors
+            .extend(report.errors.iter().map(OwnedParseError::from_parse_error));
+        Ok(AppendParseFinalReport {
+            root: OwnedRuleNode {
+                kind: OwnedRuleNodeKind::Rule {
+                    name: self.root_rule.to_string(),
+                },
+                span: Span::new(self.source_offset, source_end),
+                text: self.source,
+                children: self.committed,
+                binding_name: None,
+            },
+            errors: self.errors,
+            metrics: AppendParseMetrics {
+                reused_committed_nodes,
+                reparsed_from,
+                suffix_parse: suffix_metrics,
+            },
+        })
+    }
+}
+
+fn validate_append_grammar(grammar: &CompiledGrammar<'_>) -> Result<(), AppendParseSessionError> {
+    // Walk every level separately: the flattened child rule list omits parent
+    // definitions hidden by overrides, but those definitions remain reachable
+    // from parent-authored bodies and `super` dispatch.
+    let mut current = Some(grammar);
+    while let Some(level) = current {
+        for rule in level.rules() {
+            if expression_is_future_dependent(&rule.expression) {
+                return Err(AppendParseSessionError::FutureDependentExpression);
+            }
+            if expression_contains_super(&rule.expression) {
+                return Err(AppendParseSessionError::SuperExpression);
+            }
+        }
+        validate_non_recursive_call_graph(level)?;
+        current = level.parent.as_deref();
+    }
+    Ok(())
+}
+
+fn validate_non_recursive_call_graph(
+    grammar: &CompiledGrammar<'_>,
+) -> Result<(), AppendParseSessionError> {
+    let mut complete = Vec::new();
+    for rule in grammar.rules() {
+        let mut active = Vec::new();
+        validate_rule_calls(grammar, rule.name, &mut active, &mut complete)?;
+    }
+    Ok(())
+}
+
+fn validate_rule_calls<'g>(
+    grammar: &CompiledGrammar<'g>,
+    name: &'g str,
+    active: &mut Vec<&'g str>,
+    complete: &mut Vec<&'g str>,
+) -> Result<(), AppendParseSessionError> {
+    if complete.contains(&name) {
+        return Ok(());
+    }
+    if active.contains(&name) {
+        return Err(AppendParseSessionError::RecursiveRule);
+    }
+    let Some(rule) = grammar.rule(name) else {
+        // Formal parameters and unresolved external references are not call
+        // graph vertices in this compiled grammar.
+        return Ok(());
+    };
+    active.push(rule.name);
+    validate_expression_calls(grammar, &rule.expression, active, complete)?;
+    active.pop();
+    complete.push(rule.name);
+    Ok(())
+}
+
+fn validate_expression_calls<'g>(
+    grammar: &CompiledGrammar<'g>,
+    expression: &RuleExpression<'g>,
+    active: &mut Vec<&'g str>,
+    complete: &mut Vec<&'g str>,
+) -> Result<(), AppendParseSessionError> {
+    match expression {
+        RuleExpression::Rule(name) => validate_rule_calls(grammar, name, active, complete),
+        RuleExpression::Apply { rule, args } => {
+            for arg in args {
+                validate_expression_calls(grammar, arg, active, complete)?;
+            }
+            validate_rule_calls(grammar, rule, active, complete)
+        }
+        RuleExpression::Sequence(items) | RuleExpression::Choice(items) => {
+            for item in items {
+                validate_expression_calls(grammar, item, active, complete)?;
+            }
+            Ok(())
+        }
+        RuleExpression::Optional(inner)
+        | RuleExpression::OneOrMore(inner)
+        | RuleExpression::ZeroOrMore(inner)
+        | RuleExpression::And(inner)
+        | RuleExpression::Not(inner)
+        | RuleExpression::Cut(inner)
+        | RuleExpression::Named { inner, .. } => {
+            validate_expression_calls(grammar, inner, active, complete)
+        }
+        RuleExpression::Transform { input, .. } => {
+            validate_expression_calls(grammar, input, active, complete)
+        }
+        RuleExpression::Literal(_)
+        | RuleExpression::CharacterClass(_)
+        | RuleExpression::UntilLiteral(_)
+        | RuleExpression::Super(_) => Ok(()),
+    }
+}
+
+fn expression_contains_super(expression: &RuleExpression<'_>) -> bool {
+    match expression {
+        RuleExpression::Super(_) => true,
+        RuleExpression::Sequence(items) | RuleExpression::Choice(items) => {
+            items.iter().any(expression_contains_super)
+        }
+        RuleExpression::Optional(inner)
+        | RuleExpression::OneOrMore(inner)
+        | RuleExpression::ZeroOrMore(inner)
+        | RuleExpression::And(inner)
+        | RuleExpression::Not(inner)
+        | RuleExpression::Cut(inner)
+        | RuleExpression::Named { inner, .. } => expression_contains_super(inner),
+        RuleExpression::Transform { input, .. } => expression_contains_super(input),
+        RuleExpression::Apply { args, .. } => args.iter().any(expression_contains_super),
+        RuleExpression::Rule(_)
+        | RuleExpression::Literal(_)
+        | RuleExpression::CharacterClass(_)
+        | RuleExpression::UntilLiteral(_) => false,
+    }
+}
+
+fn expression_is_future_dependent(expression: &RuleExpression<'_>) -> bool {
+    match expression {
+        RuleExpression::UntilLiteral(_) | RuleExpression::And(_) | RuleExpression::Not(_) => true,
+        RuleExpression::Sequence(items) | RuleExpression::Choice(items) => {
+            items.iter().any(expression_is_future_dependent)
+        }
+        RuleExpression::Optional(inner)
+        | RuleExpression::OneOrMore(inner)
+        | RuleExpression::ZeroOrMore(inner)
+        | RuleExpression::Cut(inner)
+        | RuleExpression::Named { inner, .. } => expression_is_future_dependent(inner),
+        RuleExpression::Transform { input, .. } => expression_is_future_dependent(input),
+        RuleExpression::Apply { args, .. } => args.iter().any(expression_is_future_dependent),
+        RuleExpression::Rule(_)
+        | RuleExpression::Literal(_)
+        | RuleExpression::CharacterClass(_)
+        | RuleExpression::Super(_) => false,
+    }
+}
+
 /// Parser work counters for one interpreted parse.
 ///
 /// Reports return this value so callers can inspect whether packrat
@@ -5751,5 +6220,218 @@ mod tests {
             assert!(!code.as_str().is_empty());
             assert!(!code.message().is_empty());
         }
+    }
+
+    fn owned_one_shot(
+        grammar: &CompiledGrammar<'_>,
+        root_rule: &str,
+        source: &str,
+        source_offset: usize,
+    ) -> (OwnedRuleNode, Vec<OwnedParseError>) {
+        let report = interpret_region_recovering(grammar, root_rule, source, source_offset);
+        let root = report.root.expect("repetition root").to_owned_tree();
+        let errors = report
+            .errors
+            .iter()
+            .map(OwnedParseError::from_parse_error)
+            .collect();
+        (root, errors)
+    }
+
+    #[test]
+    fn append_session_matches_one_shot_at_every_utf8_split() {
+        let rules = parse_grammar_source(
+            "grammar stream\n\
+             rule root = item*\n\
+             rule item = record | word | mark\n\
+             rule record = `(` word `:` word `)`\n\
+             rule word = [A-Za-zé]+\n\
+             rule mark = `END`\n\
+             end\n",
+        );
+        let grammar = CompiledGrammar::compile(rules);
+        // Exercises nesting, literals, a multibyte character/class repetition,
+        // and default trivia including a line comment.
+        let source = "(alpha:bé) // trailing comment\n gamma END";
+        let expected = owned_one_shot(&grammar, "root", source, 41);
+        for split in (0..=source.len()).filter(|split| source.is_char_boundary(*split)) {
+            let mut session =
+                AppendParseSession::new(&grammar, "root", 41).expect("supported grammar");
+            let first = session.append(&source[..split]).unwrap();
+            assert!(
+                first.errors.is_empty(),
+                "EOF suffix became durable at split {split}"
+            );
+            session.append(&source[split..]).unwrap();
+            let final_report = session.finish().unwrap();
+            assert_eq!(
+                (final_report.root, final_report.errors),
+                expected,
+                "split {split}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_session_reuses_committed_prefix_and_preserves_owned_nodes() {
+        let rules =
+            parse_grammar_source("grammar words\nrule root = word*\nrule word = [A-Za-z]+\nend\n");
+        let grammar = CompiledGrammar::compile(rules);
+        let mut session =
+            AppendParseSession::new(&grammar, "root", 100).expect("supported grammar");
+        let first = session.append("one two three").unwrap();
+        assert_eq!(first.newly_committed.len(), 2);
+        assert_eq!(first.pending_from, 108);
+        let stable = session.committed().to_vec();
+
+        let second = session.append("fold four").unwrap();
+        assert_eq!(second.metrics.reused_committed_nodes, 2);
+        assert_eq!(second.metrics.reparsed_from, 108);
+        assert_eq!(&session.committed()[..2], stable.as_slice());
+        assert_eq!(session.committed()[0].span, Span::new(100, 103));
+        assert_eq!(session.committed()[1].span, Span::new(104, 107));
+        let final_report = session.finish().unwrap();
+        let expected = owned_one_shot(&grammar, "root", "one two threefold four", 100);
+        assert_eq!((final_report.root, final_report.errors), expected);
+    }
+
+    #[test]
+    fn append_session_defers_incomplete_eof_error_until_finish() {
+        let rules = parse_grammar_source(
+            "grammar brackets\n\
+             rule root = item+\n\
+             rule item = `[` word `]`\n\
+             rule word = [A-Za-z]+\n\
+             end\n",
+        );
+        let grammar = CompiledGrammar::compile(rules);
+        let source = "[done] [unfinished";
+        let mut session = AppendParseSession::new(&grammar, "root", 9).expect("supported grammar");
+        let update = session.append(source).unwrap();
+        assert_eq!(update.status, AppendParseStatus::Pending);
+        assert!(
+            update.errors.is_empty(),
+            "EOF failure must remain provisional"
+        );
+        assert!(!update.pending_errors.is_empty());
+        let final_report = session.finish().unwrap();
+        let expected = owned_one_shot(&grammar, "root", source, 9);
+        assert_eq!((final_report.root, final_report.errors), expected);
+        assert!(!expected.1.is_empty());
+        assert_eq!(expected.1[0].span, Span::new(27, 27));
+    }
+
+    #[test]
+    fn append_session_empty_chunks_are_deterministic() {
+        let rules =
+            parse_grammar_source("grammar words\nrule root = word*\nrule word = [a-z]+\nend\n");
+        let grammar = CompiledGrammar::compile(rules);
+        let mut session = AppendParseSession::new(&grammar, "root", 5).unwrap();
+        let empty_a = session.append("").unwrap();
+        let empty_b = session.append("").unwrap();
+        assert_eq!(empty_a, empty_b);
+        session.append("alpha").unwrap();
+        let pending_a = session.append("").unwrap();
+        let pending_b = session.append("").unwrap();
+        assert_eq!(pending_a, pending_b);
+    }
+
+    #[test]
+    fn append_session_rejects_unsupported_and_future_dependent_grammars() {
+        let unsupported = CompiledGrammar::compile(parse_grammar_source(
+            "grammar one\nrule root = item\nrule item = `x`\nend\n",
+        ));
+        assert_eq!(
+            AppendParseSession::new(&unsupported, "root", 0).err(),
+            Some(AppendParseSessionError::UnsupportedRoot)
+        );
+
+        for body in ["until(`;`)", "&`x` `x`", "!`x` `y`"] {
+            let source =
+                alloc::format!("grammar future\nrule root = item*\nrule item = {body}\nend\n");
+            let grammar = CompiledGrammar::compile(parse_grammar_source(&source));
+            assert_eq!(
+                AppendParseSession::new(&grammar, "root", 0).err(),
+                Some(AppendParseSessionError::FutureDependentExpression),
+                "{body}"
+            );
+        }
+    }
+
+    #[test]
+    fn append_session_rejects_recursive_item_growth_repro() {
+        let direct = CompiledGrammar::compile(parse_grammar_source(
+            "grammar recursive\n\
+             rule root = item*\n\
+             rule item = item atom `!` | atom\n\
+             rule atom = `a`\n\
+             end\n",
+        ));
+        assert_eq!(
+            AppendParseSession::new(&direct, "root", 0).err(),
+            Some(AppendParseSessionError::RecursiveRule)
+        );
+
+        let indirect = CompiledGrammar::compile(parse_grammar_source(
+            "grammar indirect\n\
+             rule root = item*\n\
+             rule item = other | `x`\n\
+             rule other = item\n\
+             end\n",
+        ));
+        assert_eq!(
+            AppendParseSession::new(&indirect, "root", 0).err(),
+            Some(AppendParseSessionError::RecursiveRule)
+        );
+    }
+
+    #[test]
+    fn append_session_rejects_super_even_when_flattened_rules_look_safe() {
+        let parent = CompiledGrammar::compile(parse_grammar_source(
+            "grammar parent\nrule hidden = &`x` `x`\nend\n",
+        ));
+        let child_rules = parse_grammar_source(
+            "grammar child\n\
+             rule root = item*\n\
+             rule item = super.hidden\n\
+             rule hidden = `x`\n\
+             end\n",
+        );
+        let child = CompiledGrammar::compile_with_parent(child_rules, &parent);
+        assert_eq!(
+            AppendParseSession::new(&child, "root", 0).err(),
+            Some(AppendParseSessionError::SuperExpression)
+        );
+    }
+
+    #[test]
+    fn append_session_reports_coordinate_overflow_without_mutating_source() {
+        let grammar = CompiledGrammar::compile(parse_grammar_source(
+            "grammar words\nrule root = word*\nrule word = [a-z]+\nend\n",
+        ));
+        let mut session = AppendParseSession::new(&grammar, "root", usize::MAX).unwrap();
+        assert_eq!(
+            session.append("x"),
+            Err(AppendParseSessionError::SourceOffsetOverflow)
+        );
+        assert_eq!(session.source(), "");
+        let report = session.finish().unwrap();
+        assert_eq!(report.root.span, Span::new(usize::MAX, usize::MAX));
+    }
+
+    #[test]
+    fn append_session_accepts_non_recursive_parametric_rules() {
+        let parametric = CompiledGrammar::compile(parse_grammar_source(
+            "grammar params\n\
+             rule root = item*\n\
+             rule item = wrapped<[A-Za-z]+>\n\
+             rule wrapped<value> = `[` value `]`\n\
+             end\n",
+        ));
+        let mut session = AppendParseSession::new(&parametric, "root", 0).unwrap();
+        session.append("[alpha] [beta]").unwrap();
+        let final_report = session.finish().unwrap();
+        assert_eq!(final_report.errors, Vec::new());
+        assert_eq!(final_report.root.children.len(), 2);
     }
 }

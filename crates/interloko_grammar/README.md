@@ -168,6 +168,52 @@ assert_eq!(integer.name(), Some("name"));
 assert_eq!(integer.text, "integer");
 ```
 
+
+## Append-only resumability
+
+`interpret_region_recovering` is a one-shot editor recovery operation: it
+reparses the complete supplied region and inserts recovery nodes for text it
+cannot match. `AppendParseSession` adds append-only resumability for streaming
+callers. It owns the appended UTF-8 text and durable `OwnedRuleNode` children,
+then reparses only the suffix beginning at `AppendParseUpdate::pending_from`.
+`finish` consumes the session and returns a lifetime-free final tree and owned
+errors.
+
+The resumable root must be exactly `Rule(inner)*` or `Rule(inner)+`. A session
+keeps the trailing successful item provisional because choices, optionals, and
+repetitions can grow at EOF. If a suffix has any recovery error, the whole
+suffix remains provisional: apparent items inside an incomplete nested item
+are not safe synchronization points. Thus an incomplete EOF fragment never
+becomes a durable recovery error before `finish`.
+
+Iteration 1 rejects a compiled grammar containing `until(...)`, lookahead,
+`super`, or any recursive named-rule call graph, including currently
+unreachable rules. These forms can depend on input beyond a candidate boundary,
+grow a previously committed recursive item, or hide an unsafe parent rule.
+Literal and character-class expressions, sequences, choices, optionals,
+repetitions, transforms, cuts, named bindings, and non-recursive parametric
+applications are accepted under the recovery-free suffix and one-item-lag
+rules. This is a conservative structural subset rather than a claim of general
+incremental PEG parsing. Appends that would overflow absolute source
+coordinates fail without changing the session.
+
+```rust
+use interloko_grammar::{
+    AppendParseSession, CompiledGrammar, parse_grammar_source,
+};
+
+let rules = parse_grammar_source(
+    "grammar words\nrule root = word*\nrule word = [A-Za-z]+\nend\n",
+);
+let grammar = CompiledGrammar::compile(rules);
+let mut session = AppendParseSession::new(&grammar, "root", 20)?;
+session.append("alpha beta")?;
+session.append(" gamma")?;
+let report = session.finish()?;
+assert_eq!(report.root.span.start, 20);
+# Ok::<(), interloko_grammar::AppendParseSessionError>(())
+```
+
 ## Parse Errors
 
 Failures return a [`ParseError`] with a [`Span`] and a list of expected
@@ -292,3 +338,4 @@ parse-tree and action-descriptor data.
 [`inspect_region`]: crate::inspect_region
 [`interpret_region`]: crate::interpret_region
 [`parse_grammar_source`]: crate::parse_grammar_source
+
